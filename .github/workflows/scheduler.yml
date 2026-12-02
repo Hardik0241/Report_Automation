@@ -13,6 +13,14 @@ on:
     - cron: '30 9-14 * * *'   # Every 30 min from 09:30 UTC to 14:30 UTC (3:00 PM to 8:30 PM IST)
     - cron: '30 15 * * *'     # FINAL RUN at 15:30 UTC (9:00 PM IST - DEADLINE)
   workflow_dispatch:
+    # Allow manual trigger with optional date input
+    inputs:
+      force_date:
+        description: 'Enter date (dd-mm-yyyy) to process emails from that specific date. Leave empty for today.'
+        required: false
+        type: string
+        default: ''
+        placeholder: 'e.g., 28-08-2026'
 
 jobs:
   run-processor:
@@ -68,6 +76,8 @@ jobs:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          # Pass the manual input (if set) as FORCE_DATE (optional)
+          FORCE_DATE: ${{ github.event.inputs.force_date }}
 
       - name: Debug - Check if logs file exists
         run: |
