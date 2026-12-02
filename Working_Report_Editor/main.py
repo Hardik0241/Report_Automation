@@ -8,9 +8,11 @@ UPDATED: Added logic to mark Sales employees as "Not Sent" if they submit after 
 UPDATED: HR employees are NOT subject to the 09:00 PM deadline rule
 UPDATED: Added graceful error handling for Sheets connection failures
 UPDATED: Moved _mark_all_as_not_sent_for_date() AFTER parse and validation to prevent marking "Not Sent" for failed or skipped emails
+UPDATED: Added FORCE_DATE support for manual workflow_dispatch runs (dd-mm-yyyy)
 """
 
 import logging
+import os
 import time
 import sys
 from datetime import datetime
@@ -44,13 +46,40 @@ logger = logging.getLogger(__name__)
 PROCESSED_EMAILS = set()
 
 
+# ✅ NEW: Read and validate FORCE_DATE from environment (dd-mm-yyyy)
+def get_force_date() -> Optional[str]:
+    """
+    Returns the FORCE_DATE in 'dd-mm-yyyy' format if set and valid, otherwise None.
+    Used for manual workflow_dispatch runs to process emails from a specific date.
+    """
+    raw = os.getenv("FORCE_DATE", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.strptime(raw, "%d-%m-%Y")
+        # Normalise back to string in case of stray whitespace
+        return parsed.strftime("%d-%m-%Y")
+    except ValueError:
+        logger.warning(
+            f"⚠️ Invalid FORCE_DATE '{raw}' (expected dd-mm-yyyy). Ignoring and using today's date."
+        )
+        return None
+
+
 class ReportProcessor:
     _date_marked_not_sent: Dict[str, bool] = {}
-    
+
     def __init__(self):
         print("DEBUG: Initialising ReportProcessor", flush=True)
         logger.info("Initialising ReportProcessor...")
-        
+
+        # ✅ NEW: Load FORCE_DATE once at startup
+        self.force_date: Optional[str] = get_force_date()
+        if self.force_date:
+            logger.info(f"🔧 FORCE_DATE is set → processing emails for {self.force_date}")
+        else:
+            logger.info("📅 No FORCE_DATE set → processing today's emails")
+
         # UPDATED: Graceful handling of Sheets connection failures
         try:
             self.sheets = SheetsService()
@@ -63,7 +92,7 @@ class ReportProcessor:
             logger.error("   4. SPREADSHEET_IDs are correct in secrets")
             # Exit with error code so GitHub Actions knows it failed
             sys.exit(1)
-        
+
         self.gmail = GmailReader()
         self.parser = GeminiParser()
         self.vision = VisionParser()
@@ -73,15 +102,15 @@ class ReportProcessor:
 
     def _match_sender_to_department(self, sender_email: str) -> Tuple[Optional[str], Optional[str]]:
         sender_lower = sender_email.lower()
-        
+
         for email, name in SALES_EMAIL_MAP.items():
             if email.lower() == sender_lower:
                 return ("Sales", name)
-        
+
         for email, name in HR_EMAIL_MAP.items():
             if email.lower() == sender_lower:
                 return ("HR", name)
-        
+
         return (None, None)
 
     def _check_already_in_sheet(self, department: str, employee_name: str, date_str: str) -> bool:
@@ -89,10 +118,10 @@ class ReportProcessor:
             row_num = self.sheets.find_employee_row(department, date_str, employee_name)
             if not row_num:
                 return False
-            
+
             ws = self.sheets._get_worksheet(department, date_str)
             row_data = ws.row_values(row_num)
-            
+
             mapping = self.sheets.get_column_mapping(department)
             for field, col in mapping.items():
                 if field not in ("Date", "Employee Name", "Report Status"):
@@ -101,7 +130,7 @@ class ReportProcessor:
                         if val not in ["", "0", "00:00:00", "Not Sent", "Invalid"]:
                             logger.info(f"Employee {employee_name} already has data in sheet for {date_str}: {field}={val}")
                             return True
-            
+
             return False
         except Exception as e:
             logger.warning(f"Error checking sheet for {employee_name}: {e}")
@@ -116,11 +145,28 @@ class ReportProcessor:
             logger.warning(f"Error comparing dates: {e}")
             return False
 
+    # ✅ NEW: Replaces _is_today_date — respects FORCE_DATE
+    def _is_target_date(self, date_str: str) -> bool:
+        """
+        Returns True if this email's date matches the date we should process.
+        - If FORCE_DATE is set → compare against FORCE_DATE.
+        - Otherwise → compare against today.
+        """
+        try:
+            email_date = datetime.strptime(date_str, "%d-%m-%Y").date()
+            if self.force_date:
+                target_date = datetime.strptime(self.force_date, "%d-%m-%Y").date()
+                return email_date == target_date
+            return email_date == datetime.now().date()
+        except Exception as e:
+            logger.warning(f"Error comparing dates: {e}")
+            return False
+
     def _is_after_sales_deadline(self, received_time: datetime) -> bool:
         """Check if the received time is after the Sales deadline (09:00 PM IST)"""
         hour = received_time.hour
         minute = received_time.minute
-        
+
         if hour > SALES_DEADLINE_HOUR:
             return True
         elif hour == SALES_DEADLINE_HOUR and minute >= SALES_DEADLINE_MINUTE:
@@ -131,7 +177,7 @@ class ReportProcessor:
         key = f"{dept}_{date_str}"
         if key in ReportProcessor._date_marked_not_sent:
             return
-        
+
         logger.info(f"📝 Marking all {dept} employees as 'Not Sent' for {date_str}")
         try:
             self.sheets.mark_all_as_not_sent(dept, date_str)
@@ -188,12 +234,18 @@ class ReportProcessor:
             logger.info(f"📅 Email date: {date_str}, Today: {datetime.now().strftime('%d-%m-%Y')}")
 
             # ============================================================
-            # ✅ STEP 1: Check if email is from today FIRST
+            # ✅ STEP 1: Check if email matches the target date
+            # (FORCE_DATE if set, otherwise today)
             # ============================================================
-            if not self._is_today_date(date_str):
-                logger.info(f"⏭️ Skipping email from {date_str} (not today's date) - will remain unread")
+            if not self._is_target_date(date_str):
+                if self.force_date:
+                    logger.info(
+                        f"⏭️ Skipping email from {date_str} (does not match FORCE_DATE {self.force_date})"
+                    )
+                else:
+                    logger.info(f"⏭️ Skipping email from {date_str} (not today's date) - will remain unread")
                 self.tracker.mark_processed(email_hash)
-                return {"status": "SKIPPED_OLD_DATE", "reason": f"Email date {date_str} is not today"}
+                return {"status": "SKIPPED_OLD_DATE", "reason": f"Email date {date_str} is not the target date"}
 
             # ============================================================
             # ✅ STEP 2: Check if employee already has data in sheet
@@ -231,7 +283,7 @@ class ReportProcessor:
 
             # Set status based on Sales deadline rule
             report_status = ""
-            
+
             # Only apply deadline rule to Sales department
             if dept == "Sales":
                 if self._is_after_sales_deadline(received_at):
@@ -279,9 +331,11 @@ class ReportProcessor:
         global PROCESSED_EMAILS
         PROCESSED_EMAILS = set()
         ReportProcessor._date_marked_not_sent = {}
-        
+
         logger.info("=" * 60)
         logger.info("Report Processor started")
+        if self.force_date:
+            logger.info(f"🔧 FORCE_DATE mode active → target date = {self.force_date}")
 
         emails = self.gmail.fetch_emails()
         logger.info(f"📬 Fetched {len(emails)} email(s) to process")
