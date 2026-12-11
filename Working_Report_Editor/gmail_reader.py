@@ -2,6 +2,7 @@
 gmail_reader.py — Fetch unread emails from Gmail
 READ ONLY MODE - Emails stay UNREAD
 UPDATED: Added OAuth debug prints for troubleshooting
+UPDATED: FORCE_DATE support — fetches emails from a specific date when FORCE_DATE is set
 """
 
 import base64
@@ -9,7 +10,7 @@ import hashlib
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 from google.oauth2.credentials import Credentials
@@ -100,15 +101,56 @@ class GmailReader:
             return match.group(0).strip().lower()
         return from_header.strip().lower()
 
+    # ✅ NEW: Build Gmail query dynamically based on FORCE_DATE
+    def _build_query(self) -> str:
+        """
+        Returns the Gmail search query.
+        - If FORCE_DATE (dd-mm-yyyy) is set → fetch emails from that day only.
+        - Otherwise → use the default GMAIL_QUERY from config (today's unread, etc.)
+        """
+        force_date = os.getenv("FORCE_DATE", "").strip()
+        if not force_date:
+            return GMAIL_QUERY
+
+        try:
+            dt = datetime.strptime(force_date, "%d-%m-%Y")
+        except ValueError:
+            logger.warning(
+                f"⚠️ Invalid FORCE_DATE '{force_date}' in gmail_reader (expected dd-mm-yyyy). Using default query."
+            )
+            return GMAIL_QUERY
+
+        # Gmail search uses yyyy/mm/dd. 'after:' and 'before:' are both exclusive.
+        # To capture a single day D we use: after:(D-1) before:(D+1)
+        # Example: FORCE_DATE = 28-08-2026 → after:2026/08/27 before:2026/08/29
+        after_date = (dt - timedelta(days=1)).strftime("%Y/%m/%d")
+        before_date = (dt + timedelta(days=1)).strftime("%Y/%m/%d")
+
+        # Preserve existing filters from GMAIL_QUERY (e.g. is:unread, has:attachment),
+        # but strip any existing after:/before: tokens so we don't conflict.
+        base_query = GMAIL_QUERY
+        base_query = re.sub(r'\bafter:\S+\s*', '', base_query)
+        base_query = re.sub(r'\bbefore:\S+\s*', '', base_query)
+        base_query = base_query.strip()
+
+        date_query = f"after:{after_date} before:{before_date}"
+        query = f"{base_query} {date_query}".strip() if base_query else date_query
+
+        logger.info(f"🔧 FORCE_DATE active → Gmail query: {query}")
+        return query
+
     @with_retry()
     def fetch_emails(self) -> List[Dict]:
         svc = self._get_service()
         emails = []
 
+        query = self._build_query()   # ✅ NEW: dynamic query
+        logger.info(f"📨 Using Gmail query: {query}")
+
         try:
             result = svc.users().messages().list(
                 userId=GMAIL_USER_ID,
-                q=GMAIL_QUERY,
+                q=query,
                 maxResults=MAX_EMAILS_PER_RUN,
             ).execute()
         except HttpError as exc:
@@ -119,7 +161,7 @@ class GmailReader:
             ) from exc
 
         messages = result.get("messages", [])
-        logger.info(f"Found {len(messages)} unread email(s) from allowed senders")
+        logger.info(f"Found {len(messages)} email(s) matching query")
         print(f"DEBUG: Gmail API returned {len(messages)} messages", flush=True)
 
         for msg_stub in messages:
