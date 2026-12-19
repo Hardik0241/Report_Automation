@@ -33,6 +33,7 @@ SALES_EMPLOYEES = [
     "Praful", "Sachin", "Aishwary",
     "Muskan", "Ellias", "Faisal",
     "Ahleem", "Rameez", "Himanshu", "Rutuparn", "Anindita",
+    "Khushboo", "Harsh",
 ]
 
 HR_EMPLOYEES = [
@@ -58,6 +59,8 @@ SALES_EMAIL_MAP = {
     "himanshus.edujam@gmail.com": "Himanshu",
     "rutuparn.edujam@gmail.com": "Rutuparn",
     "aninditam.edujam@gmail.com": "Anindita",
+    "khushbooy.edujam@gmail.com": "Khushboo",
+    "harshm.edujam@gmail.com": "Harsh",
 }
 
 HR_EMAIL_MAP = {
